@@ -1,8 +1,143 @@
 # video-mix — 混剪视频制作 Skill
 
-用**全免费、免 API Key** 的接口完成「文生图 → 图生视频 → 对口型 → 配音字幕 → 混剪成片」全流程。
+为 **WorkBuddy / Claude Code 等 Agent 运行时**设计的混剪视频技能包，
+也可作为独立命令行工具使用。
 
-为 **WorkBuddy / Claude Code 等 Agent 运行时**设计的技能包，也可作为独立命令行工具使用。
+**默认路线是「真实素材优先」**：抓取免 key 的实拍视频 → 用仿射残差算法自动
+挑选真动态片段并定位主体裁切 → ffmpeg 本地合成为带转场、字幕与统一调色的成片。
+**零额度、零 key、零 GPU。**
+
+也支持「文生图 → 图生视频 → 对口型 → 配音字幕 → 混剪成片」的完整 AI 生成路线
+（需要时配 Pollinations key）。
+
+---
+
+## 为什么默认走真实素材
+
+**静态图 + 运镜不是动态。**zoom/pan 能被仿射模型完全解释，所以画面在动、
+主体没动，观感就是"图片拼接"。
+
+用 `measure_motion.py` 量化（仿射残差），差距是 **10–80 倍**：
+
+| 素材 | 残差 | 判定 |
+|---|---|---|
+| 静态图 + Ken Burns 运镜 | 0.035 – 0.087 | ❌ 一眼假 |
+| AI 图生视频（弱动态） | 0.2 – 1.0 | ⚠️ 不稳定 |
+| **真实拍摄素材** | **0.75 – 5.6** | ✅ 真动态 |
+| **真实素材拼接的成片（实测）** | **2.10** | ✅ |
+
+真实素材还有三个 AI 路线得不到的优势：**镜头语言专业**、**角色一致性天然成立**
+（同一只猫就是同一只猫，不用靠提示词锚点硬撑）、**零额度零 key**。
+
+实测：20 条免 key 实拍素材里 6 条是真动态，足够做 5–30 秒的片子。
+
+---
+
+## 真实素材优先：四步出片
+
+```bash
+# 1. 建素材池：抓免 key 实拍视频，自动打分排序
+python scripts/stock_pool.py --out pool --workers 8
+
+# 2. 自动选段：挑活动最强的窗口 + 定位主体在画面的位置
+python scripts/stock_select.py pool --out selects.json --window 1.7
+
+# 3. 配音 + 字幕 + 配乐混音
+python scripts/tts.py --script script.txt --out audio/voice.mp3 \
+  --srt audio/voice.srt --voice xiaoyi --rate=+12%
+python scripts/audio_score.py --duration 5.2 --out audio/score.wav \
+  --room-out audio/room.wav --voice audio/voice.mp3 --mix-out audio/mix.wav
+
+# 4. 装配（切裁拼接 + 转场 + 字幕）+ 统一调色
+python scripts/build_from_pool.py --pool pool --selects selects.json \
+  --plan kitty_plan.json --out raw.mp4 \
+  --audio audio/mix.wav --subtitles audio/voice.srt --clips-out clips
+python scripts/grade.py --in raw.mp4 --out final.mp4 --preset natural
+
+# 验收（必跑）：残差低于 0.35 就别说这是"真动态"
+python scripts/measure_motion.py final.mp4
+```
+
+`kitty_plan.json` 里每镜写 `source` / `start` / `end` / `crop_frac`，
+后三项直接取自 `selects.json`。**镜头切点要对齐字幕时间轴**——
+配音 4.1 秒就按 4.1 秒排镜头，每个剪辑点落在词的开头。
+
+**选镜时优先挑同品种、同色系的片段**（脚本会输出素材的 slug 描述，
+如 `white-cat-with-blue-eyes`），虎斑配虎斑。
+
+---
+
+## AI 生成路线
+
+需要主题无法用实拍覆盖时才走这条。
+
+```bash
+# 1. 写分镜表（提示词用**英文**）
+#    a fluffy orange tabby cat sitting on a windowsill watching rain | shot01-cat
+
+# 2. 批量生图
+python scripts/gen_shots.py --shots shots.txt --outdir ./shots
+
+# 3. 图生视频
+python scripts/gen_video.py --image shots/shot01-cat.jpg \
+  --prompt "the cat blinks, rain streaks the window" --out clips/clip01.mp4
+
+# 4. 配音 + 自动同步字幕
+python scripts/tts.py --script script.txt --out voice.mp3 --srt voice.srt --voice yunxi
+
+# 5. 图片对口型（人物出镜时）
+python scripts/lipsync.py --image shots/shot01-cat.jpg --audio voice.mp3 --out clips/lip01.mp4
+
+# 6. 合成成片
+python scripts/mix.py --clips clips/clip01.mp4 clips/clip02.mp4 \
+  --out final.mp4 --width 1080 --height 1920 --transition fade \
+  --subtitles voice.srt --voice voice.mp3 --bgm bgm.mp3
+```
+
+> 📖 完整流水线、提示词工程踩坑记录、配乐与闪避做法：
+> `references/finishing.md`
+
+---
+
+## 接入剪映专业版（可选，继续精修）
+
+成片一步就出。想**在剪映里继续调**（换字体、加花字、做音效、改节奏），
+把素材直接变成可编辑的剪映工程：
+
+```bash
+# --install 直接写进剪映草稿目录，打开剪映首页就能看到
+python scripts/jianying_draft.py \
+  --clips clips/clip01.mp4 clips/clip02.mp4 clips/clip03.mp4 \
+  --voice voice.mp3 --bgm bgm.mp3 --subtitles voice.srt \
+  --name "我的混剪" --install
+```
+
+| 轨道 | 内容 |
+|---|---|
+| 主视频轨 | 每个片段独立 segment，转场是**剪映原生转场**（可改时长/样式） |
+| 字幕轨 | 真正的文本片段，能一键换字体/描边/花字——**不是烧进画面的** |
+| 旁白轨 / BGM 轨 | 分轨摆放，BGM 已按旁白自动做好音量闪避关键帧 |
+
+**读写已有的加密草稿**（剪映 6.0 起草稿是加密的）：
+
+```bash
+pip install pycryptodome
+python scripts/jianying_crypto.py -p ~/Movies/JianyingPro/User\ Data/Projects/com.lveditor.draft/我的草稿/draft_info.json
+```
+
+加密算法已逆转为**纯 Python**（AES-256-GCM，key/nonce 藏在密文自身的 12 个固定偏移里）——
+不需要装剪映、不需要 hook、不需要调用原生库。
+
+**草稿打不开时**（版本兼容问题）：
+
+```bash
+# 降级方案：素材包 + SRT + manifest + premiere.xml，版本无关
+python scripts/jianying_pack.py --clips clips/clip01.mp4 --voice voice.mp3 \
+  --bgm bgm.mp3 --subtitles voice.srt --name "我的混剪"
+
+# 自查草稿哪里坏了
+python scripts/jianying_check.py ./jianying-out/我的混剪
+```
 
 ---
 
@@ -12,8 +147,8 @@
 
 本 skill 不做这个假设。它的默认运行环境是**没有独立显卡的机器**（Intel Mac、集显、云主机），因此：
 
-- 所有重型生成（生图、图生视频、对口型）走**云端免费 Space / 免 Key API**
-- 本地只做 **ffmpeg 后期**（拼接、转场、字幕、混音）
+- 默认路线**不生成画面**，而是下载真实拍摄素材，本地做 ffmpeg 后期
+- 需要生成时，重型任务走**云端免费 Space / 免 Key API**
 - 零 GPU 依赖、零 brew 依赖，`pip install` 即可运行
 
 ---
@@ -76,10 +211,13 @@ python scripts/polli_account.py quests
 
 ## 实测数据
 
-全部为 2026-11-18 在 Intel Mac（8GB RAM / 1.5GB 显存）上的真实测量，不是文档推断。
+全部为真实测量（Intel Mac，8GB RAM / 1.5GB 显存），不是文档推断。
 
 | 能力 | 后端 | 耗时 | 需要 key |
 |---|---|---|---|
+| **实拍素材抓取** | **Mixkit 免 key 库** | **几秒/条（并发）** | **❌** |
+| **实拍素材选段** | **本地 OpenCV 光流** | **3–10 秒/条** | **❌** |
+| **真实素材成片** | **本地 ffmpeg** | **10–30 秒** | **❌** |
 | 文生图 | Pollinations keyed `gen.pollinations.ai` | 2–10 秒 | ✅（无水印） |
 | 文生图 | Pollinations 匿名 `image.pollinations.ai` | 1.6–9.3 秒 | ❌（有水印，45s/张） |
 | 图生视频 | Pollinations keyed（25 个模型） | 30–120 秒 | ✅（不占 HF 额度） |
@@ -89,6 +227,10 @@ python scripts/polli_account.py quests
 | 配音 + 字幕 | Microsoft Edge TTS | 2–5 秒 | ❌ |
 | 混剪合成 | 本地 ffmpeg | 5–20 秒 | ❌ |
 | 本地运镜 | 本地 ffmpeg Ken Burns | 1–2 秒 | ❌ |
+
+**真实素材路线的产出质量**：5 秒竖屏成片仿射残差 **2.1012**（`REAL MOTION`），
+三镜分别对应蓝眼特写 / 猫扑羽毛 / 被摸蹭手，字幕与画面逐句对齐，
+调色后亮度守恒（98.6 → 105.5，提亮 7%），音轨完整保留。
 
 ---
 
@@ -116,143 +258,14 @@ pip install edge-tts imageio-ffmpeg requests gradio_client numpy pillow opencv-p
 
 ---
 
-## 快速开始
-
-以下命令均在 `video-mix/` 目录内执行（即 `cd video-mix-skill/video-mix`）。
-
-```bash
-pip install edge-tts imageio-ffmpeg requests gradio_client
-```
-
-### 1. 写分镜表（提示词用**英文**）
-
-```
-a fluffy orange tabby cat sitting on a windowsill watching rain, warm indoor light | shot01-cat
-a rocky coastline with waves crashing against rocks at dawn, cool blue tones | shot02-coast
-```
-
-### 2. 批量生图
-
-```bash
-python scripts/gen_shots.py --shots shots.txt --outdir ./shots
-```
-
-### 3. 图生视频
-
-```bash
-python scripts/gen_video.py --image shots/shot01-cat.jpg \
-  --prompt "the cat blinks, rain streaks the window" --out clips/clip01.mp4
-```
-
-### 4. 配音 + 自动同步字幕
-
-```bash
-python scripts/tts.py --script script.txt --out voice.mp3 --srt voice.srt --voice yunxi
-```
-
-### 5. 图片对口型
-
-```bash
-python scripts/lipsync.py --image shots/shot01-cat.jpg --audio voice.mp3 --out clips/lip01.mp4
-```
-
-### 6. 合成成片
-
-```bash
-python scripts/mix.py --clips clips/clip01.mp4 clips/clip02.mp4 \
-  --out final.mp4 --width 1080 --height 1920 --transition fade \
-  --subtitles voice.srt --voice voice.mp3 --bgm bgm.mp3
-```
-
-### 7. 精细化流水线（从"能看"到"能发"）
-
-上面 1–6 步出的片子**能用但粗糙**。粗糙不在素材，而在这五处：
-
-| 粗糙来源 | 快路径的做法 | 精细化的做法 |
-|---|---|---|
-| 分辨率 | 方图裁 9:16（剩 432×768） | 竖屏原生 576×1023 |
-| 色调 | 每张各调各的 | 全片统一调色（暖度可测量） |
-| 运镜 | Ken Burns 整帧同速缩放 | 2.5D 视差 + 呼吸感 + 手持微抖 |
-| 剪辑 | 等长分镜 + 全部同一种叠化 | 逐镜时长对齐台词 + 转场多样化 |
-| 声音 | 正弦波 BGM + 阈值闪避 | 加法合成音色 + 频段 EQ + 精确包络闪避 |
-
-**所有决策收进一份主控方案 JSON**，每个环节都从它读取——这是整套流程的关键：
-
-```bash
-# 1. 主控方案 shots.json：全局 anchor + 每镜时长/转场/景别/光线/台词
-python scripts/gen_stills.py --plan shots.json --outdir shots --width 1024 --height 1820
-python scripts/clean_watermark.py --indir shots --outdir shots_clean
-
-# 2. 片段：真动态优先，额度耗尽自动降级为运镜
-python scripts/make_clips.py --plan shots.json --stills shots_clean --out clips
-
-# 3. 音乐 + 房间音 + 精确闪避
-python scripts/audio_score.py --duration 28 --out audio/score.wav \
-  --room-out audio/room.wav --voice audio/voice.mp3 --mix-out audio/mix.wav
-
-# 4. 逐镜转场 + 字幕 + 首尾淡入淡出
-python scripts/assemble.py --plan shots.json --clips clips --out raw.mp4 \
-  --audio audio/mix.wav --subtitles audio/voice.srt
-
-# 5. 全片统一调色
-python scripts/grade.py --in raw.mp4 --out final.mp4 --preset amber
-```
-
-> 📖 **做片之前务必读 `references/finishing.md`**——里面是完整提示词工程踩坑记录：
-> `frame` 会招来相框、`ginger` 会变成发色、写"人的腿"一定画出人、
-> 免费档分辨率天花板、以及调色/闪避/字幕样式的具体做法。
-
-### 8. 接入剪映专业版（可选，继续精修）
-
-成片一步就出。想**在剪映里继续调**（换字体、加花字、做音效、改节奏），
-把素材直接变成可编辑的剪映工程：
-
-```bash
-# --install 直接写进剪映草稿目录，打开剪映首页就能看到
-python scripts/jianying_draft.py \
-  --clips clips/clip01.mp4 clips/clip02.mp4 clips/clip03.mp4 \
-  --voice voice.mp3 --bgm bgm.mp3 --subtitles voice.srt \
-  --name "我的混剪" --install
-```
-
-打开后已经排好：
-
-| 轨道 | 内容 |
-|---|---|
-| 主视频轨 | 每个片段独立 segment，转场是**剪映原生转场**（可改时长/样式） |
-| 字幕轨 | 真正的文本片段，能一键换字体/描边/花字——**不是烧进画面的** |
-| 旁白轨 / BGM 轨 | 分轨摆放，BGM 已按旁白自动做好音量闪避关键帧 |
-
-> 💡 工具会**同时写 `draft_info.json` 和 `draft_content.json`**。剪映 6.0 起只认
-> `draft_info.json`，用旧名字会报"草稿内容已损坏"，两个都写就不用管版本。
-
-**读写已有的加密草稿**（剪映 6.0 起草稿是加密的）：
-
-```bash
-pip install pycryptodome
-python scripts/jianying_crypto.py -p ~/Movies/JianyingPro/User\ Data/Projects/com.lveditor.draft/我的草稿/draft_info.json
-```
-
-加密算法已逆转为**纯 Python**（AES-256-GCM，key/nonce 藏在密文自身的 12 个固定偏移里）——
-不需要装剪映、不需要 hook、不需要调用原生库。
-
-**草稿打不开时**（版本兼容问题）：
-
-```bash
-# 降级方案：素材包 + SRT + manifest + premiere.xml，版本无关
-python scripts/jianying_pack.py --clips clips/clip01.mp4 --voice voice.mp3 \
-  --bgm bgm.mp3 --subtitles voice.srt --name "我的混剪"
-
-# 自查草稿哪里坏了
-python scripts/jianying_check.py ./jianying-out/我的混剪
-```
-
----
-
 ## 脚本
 
 | 脚本 | 作用 |
 |---|---|
+| `scripts/stock_pool.py` | 抓免 key 实拍素材并自动打分（**默认路线起点**） |
+| `scripts/stock_select.py` | 自动选段（截尾均值）+ 主体定位裁切 |
+| `scripts/build_from_pool.py` | 从真实素材切裁拼接成片，带转场与字幕 |
+| `scripts/measure_motion.py` | 仿射残差测量，区分真动态与运镜（**交付前必跑**） |
 | `scripts/polli_account.py` | 额度管理：余额、用量、quest 清单、key 保存、模型列表 |
 | `scripts/pollinations_client.py` | Pollinations 客户端（图像/视频/账户 API） |
 | `scripts/gen_image.py` | 单张文生图（keyed 无水印 / anon 有水印，带缓存） |
@@ -272,21 +285,33 @@ python scripts/jianying_check.py ./jianying-out/我的混剪
 | `scripts/make_clips.py` | 分发到真动态或运镜，额度耗尽自动降级 |
 | `scripts/audio_score.py` | 加法合成 BGM + 房间底噪 + 精确闪避混音 |
 | `scripts/assemble.py` | 逐镜转场 + 字幕样式 + 首尾淡入淡出 |
-| `scripts/grade.py` | 全片统一调色 + 暗角 + 颗粒 + 高光溢出 |
+| `scripts/grade.py` | 全片统一调色 + 暗角 + 颗粒 + 高光溢出（亮度守恒 + 保留音轨） |
 | `scripts/dewatermark.py` | 去除 Pollinations 右下角水印（OpenCV inpaint） |
 | `scripts/vmix_common.py` | 公共工具（ffmpeg 定位、依赖安装、重试、额度提示） |
 | `tests/test_jianying.py` | 剪映接入测试套件（62 个用例，只用标准库） |
+| `tests/test_measure_motion.py` | 动态判定阈值与 CLI 测试（5 个用例） |
+| `tests/test_stock_pipeline.py` | 真实素材流水线测试（18 个用例） |
 
 ### 跑一遍自测
 
 ```bash
 cd video-mix
-python3 tests/test_jianying.py -v
+python3 -m unittest discover -s tests -v
 ```
 
-62 个用例，约 30 秒。覆盖草稿加解密、SRT 解析、微秒时间单位、校验器的故障注入、
-FCPXML 命名空间，以及三个剪映脚本的端到端命令行调用。测试素材由 ffmpeg 现场合成，
-不依赖任何外部文件；缺 ffmpeg 或 `pycryptodome` 时相关用例自动跳过。
+**85 个用例，约 40 秒。**覆盖草稿加解密、SRT 解析、微秒时间单位、校验器的故障注入、
+FCPXML 命名空间、三个剪映脚本的端到端命令行调用，以及动态判定阈值、选段窗口、
+主体裁切、调色亮度守恒与音轨保留。
+
+其中两项回归对应两个真实踩过的坑：
+
+- **调色必须守住亮度。**`colortemperature` + `vignette` 叠加曾把画面亮度砍掉 41%，
+  成片发灰发暗。现在 `grade.py` 每次渲染后实测亮度，超出预算就迭代补偿。
+- **调色必须保留音轨。**`grade.py` 早期只映射视频流，旁白被静默丢弃——
+  画面完全正常，但没声音。
+
+测试素材由 ffmpeg 现场合成，不依赖任何外部文件；缺 ffmpeg 或 `pycryptodome` 时
+相关用例自动跳过。
 
 ---
 
@@ -311,6 +336,17 @@ FCPXML 命名空间，以及三个剪映脚本的端到端命令行调用。测�
 15. **剪映草稿打不开时不报错，只显示空白时间线**。用 `jianying_check.py` 自查，能定位到是哪个引用断了、哪段重叠、哪个素材丢了。
 16. **字幕时间轴重叠会被剪映拒绝**。edge-tts 生成的相邻字幕常有几十毫秒重叠，`jianying_draft.py` 已自动裁齐。
 17. **FCPXML 的命名空间必须是默认命名空间**。用 `ns1:` 前缀写 asset 元素，Premiere / Resolve 会直接拒导；时间值也要用有理数（`4/1s`）而不是小数。
+
+### 真实素材路线专属
+
+18. **静态图 + 运镜 ≠ 真动态，差距 10–80 倍**。zoom/pan 能被仿射模型完全解释，残差接近 0；主体自己的动作解释不了，残差保留。**交付前必须用 `measure_motion.py` 量**，残差 < 0.35 的片子不能说是"真动态"。
+19. **ffmpeg 自带的 `vignette` 滤镜不能用**。任何角度（PI/3.4 到 PI/5）都会吃掉 20%–45% 的平均亮度，`PI/4` 时更狠。柔和暗角要用 `geq` 生成径向亮度遮罩再 `blend=multiply`。
+20. **调色必须保留音轨**。`grade.py` 只映射视频流的话，旁白会被静默丢弃（画面完全正常，音频没了）。用 `-map 0:a? -c:a copy`。
+21. **选段窗口不能用中位数打分**。中位数在窗口有一半是活动段时就饱和，会只选中一段爆发动作的边缘、错过动作本身；普通均值又会被单帧噪声带跑。用**截尾均值**（两端各切 10%）。
+22. **残差图的轴序是 (frames, H, W)**，水平方向在**最后一维**。写"右侧热区"要用 `maps[:, :, 24:32]`，不是 `maps[:, 24:32, :]`（那是上下）。
+23. **Pollinations 图生视频不能把起始帧 base64 塞进 query**。一张 1024px 的图 base64 后 URL 约 102KB，触发 HTTP 414。改成先 POST 到 `https://media.pollinations.ai/upload` 拿媒体 URL，再把 URL 传进 `image=` 参数。
+24. **Mixkit 免 key 直链格式**是 `https://assets.mixkit.co/videos/{id}/{id}-720.mp4`，`1080` 和 `preview` 档不存在。
+25. **探测 ffmpeg 流信息时不能用 `-loglevel error`**。那个级别会连流表一起吞掉，文件明明有音频却探测成没有。
 
 ---
 
@@ -358,13 +394,15 @@ video-mix-skill/
 ├── README.md
 ├── LICENSE
 └── video-mix/
-    ├── SKILL.md                      # Agent 使用说明（含完整工作流与踩坑清单）
-    ├── scripts/                      # 14 个可执行脚本 + 公共模块
+    ├── SKILL.md                      # Agent 使用说明（含路线决策表、完整工作流与踩坑清单）
+    ├── scripts/                      # 21 个可执行脚本 + 公共模块
     ├── references/
-    │   ├── finishing.md              # 精细化流水线：提示词工程、调色、音频、字幕
+    │   ├── finishing.md              # 精细化流水线：真实素材路线、提示词工程、调色、音频、字幕
     │   ├── free-backends.md          # 所有后端的实测记录、失效清单、Space 清单
+    │   ├── jianying.md               # 剪映草稿结构与加密格式逆向
     │   ├── local-gpu.md              # 有独显时的本地部署路线
     │   └── licensing.md              # 商用授权与合规清单
+    ├── tests/                        # 85 个用例
     └── assets/
         └── shots_template.txt        # 分镜表模板
 ```
