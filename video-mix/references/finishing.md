@@ -446,7 +446,145 @@ POST https://media.pollinations.ai/upload    # multipart/form-data, 字段名 fi
 
 ---
 
+## 八之三、真实素材优先：不需要 key 的真动态路线
+
+> 2026-11-23 实测。这一节是当前**默认路线**，取代"生图 + 图生视频"。
+> 用户对上一版实拍成片的评价是"这种真实场景不错，以后可以按照这种方式来制作"。
+
+### 为什么真实素材是更好的默认
+
+| | AI 生图 + 图生视频 | 真实素材 |
+|---|---|---|
+| 真动态残差 | 0.2 – 1.0（弱、每天 2–8 镜额度） | **0.75 – 5.6** |
+| 角色一致性 | 要靠提示词锚点硬撑，会漂 | 天然成立（同一只猫就是同一只猫） |
+| 镜头语言 | 模型不专业 | 专业实拍 |
+| 成本 | 每日额度，会耗尽 | **零额度、零 key** |
+| 准备时间 | 每张图 45 秒限速 | 批量下载几分钟 |
+
+**实测产出**：20 条免 key 实拍素材里 6 条是真动态；用其中 3 条做 5 秒竖屏片，
+成片仿射残差 **2.1012**，判定 `REAL MOTION`，对照旧运镜版（0.035–0.087）
+提升 **15–80 倍**。
+
+### 四步流程
+
+```bash
+# 1. 建素材池：按关键词抓免 key 实拍视频，自动打分排序
+python scripts/stock_pool.py --out pool --workers 8
+python scripts/stock_pool.py --out pool --score-only     # 只重打分，不重下
+
+# 2. 自动选段：挑活动最强的窗口 + 定位主体位置
+python scripts/stock_select.py pool --out selects.json --window 1.7
+
+# 3. 写方案 + 成片：裁切位置取自 selects.json 的 crop_frac
+python scripts/build_from_pool.py --pool pool --selects selects.json \
+  --plan kitty_plan.json --out raw.mp4 \
+  --audio audio/mix.wav --subtitles audio/voice.srt --clips-out clips
+
+# 4. 统一调色
+python scripts/grade.py --in raw.mp4 --out final.mp4 --preset natural
+```
+
+### 选段算法：截尾均值，不是中位数
+
+`stock_select.best_window()` 给每个候选窗口打分，指标的选择直接决定选出来的
+段落对不对：
+
+- **中位数（错）**：窗口里只要有一半是活动段，中位数就饱和了。于是"2 秒爆发
+  动作"里只含 1 秒活动的窗口和完整含 2 秒的窗口得分完全一样，选出来的段落
+  只抓到动作的边缘，**动作本身被剪掉了**。
+- **普通均值（也错）**：单帧噪声就能拉高整个窗口的得分。
+- **截尾均值（对）**：两端各切 10% 再取均值。既对"整段都在动"敏感，
+  又不被单帧尖峰带跑。
+
+实测修正效果：1545（蓝眼特写）残差 3.53 → **4.21**，1778（被摸蹭手）
+1.30 → **1.44**，选中的段落完整覆盖了动作。
+
+### 裁切：让主体留在画面里
+
+`best_crop()` 在源画面上左右搜索竖屏 9:16 取景框，把主体所在的那一列留在
+画面中央。做法：
+
+1. 残差图是按 (frames, H, W) 排的，所以水平方向是**最后一维**
+2. 按 `src_w / 采样尺寸` 还原出源画面上的裁切宽度
+3. 在采样网格上按步长搜索每个取景位置的残差中位数，取最高
+4. 输出 `crop_frac`（0 = 最左，1 = 最右），`build_from_pool.cut_and_crop()`
+   直接把它换算成像素偏移
+
+> 写测试时注意：把"右侧热区"写成 `maps[:, 24:32, :]` 是错的——那是 H 维，
+> 切的是上下不是左右。正确的是 `maps[:, :, 24:32]`。
+
+### 角色一致性：靠 slug，不靠提示词
+
+Mixkit 每条素材自带 slug 描述，选段时会一起输出：
+
+```
+1545.mp4  white-cat-with-blue-eyes        resid=4.21  crop=0.00
+1779.mp4  pet-owner-playing-with-a-cute-cat resid=1.96  crop=0.24
+1778.mp4  petting-a-cute-cat-close-up       resid=1.44  crop=0.51
+```
+
+**选镜时优先挑同品种、同色系的片段**，虎斑配虎斑。这一条是实拍路线
+相对 AI 路线最大的隐性优势——不需要任何锚点提示词。
+
+### 素材来源
+
+| 站点 | key | 直链格式 |
+|---|---|---|
+| Mixkit | 免 | `https://assets.mixkit.co/videos/{id}/{id}-720.mp4` |
+
+只有 `720` 档存在，`1080` 和 `preview` 档 404。
+
+### 仍然要注意的坑
+
+1. **ffmpeg 的 `vignette` 滤镜不能用**：任何角度都掉 20%–45% 亮度，
+   `PI/4` 时更狠。柔和暗角要用 `geq` 径向遮罩 + `blend=multiply`。
+2. **调色必须 `-map 0:a? -c:a copy`**：只映射视频流会把旁白静默丢掉，
+   画面完全正常但没声音。
+3. **探测 ffmpeg 流信息不能用 `-loglevel error`**：那个级别连流表一起吞，
+   会把有音频的文件探测成没音频。
+4. **调色亮度必须实测守恒**：`colortemperature` 会真实压暗画面（实测均值
+   亮度 110 → 80），`grade.py` 现在渲染后实测并迭代补偿。
+
+---
+
 ## 九、完整流程
+
+### 路线 A（默认）：真实素材优先
+
+```bash
+# 1. 建素材池（零额度，免 key）
+python stock_pool.py --out pool --workers 8
+
+# 2. 自动选段 + 主体定位
+python stock_select.py pool --out selects.json --window 1.7
+
+# 3. 配音 + 字幕
+python tts.py --script script.txt --out audio/voice.mp3 --srt audio/voice.srt --voice xiaoyi --rate=+12%
+
+# 4. 音乐 + 房间音 + 精确闪避混音
+python audio_score.py --duration 5.2 --out audio/score.wav \
+    --room-out audio/room.wav --voice audio/voice.mp3 --mix-out audio/mix.wav
+
+# 5. 写分镜方案 kitty_plan.json：每镜的 source/start/end/crop_frac/title
+#    start/end/crop_frac 直接取自 selects.json
+
+# 6. 装配（切裁拼接 + 转场 + 字幕）
+python build_from_pool.py --pool pool --selects selects.json \
+    --plan kitty_plan.json --out raw.mp4 \
+    --audio audio/mix.wav --subtitles audio/voice.srt --clips-out clips
+
+# 7. 统一调色
+python grade.py --in raw.mp4 --out final.mp4 --preset natural
+
+# 8. 验收（必跑）
+python measure_motion.py final.mp4
+```
+
+**镜头切点要对齐字幕时间轴**：配音 4.1 秒就按 4.1 秒排镜头，
+每个剪辑点落在词的开头，成片长度自然等于字幕总长（实测 4.37s vs 字幕 4.118s，
+差值是转场消耗）。
+
+### 路线 B：AI 生成素材（主题无法实拍时）
 
 ```bash
 # 1. 写主控分镜（含 anchor / 每镜时长 / 转场 / 台词）
@@ -486,13 +624,17 @@ python grade.py --in raw.mp4 --out final.mp4 --preset amber
 
 | 脚本 | 作用 |
 |---|---|
+| `stock_pool.py` | 抓免 key 实拍素材并自动打分（默认路线起点） |
+| `stock_select.py` | 自动选段（截尾均值）+ 主体定位裁切 |
+| `build_from_pool.py` | 从真实素材切裁拼接成片，带转场与字幕 |
+| `measure_motion.py` | 仿射残差测量，区分真动态与运镜（交付前必跑） |
 | `gen_stills.py` | 按主控方案批量生图，自动去重、限速 |
 | `clean_watermark.py` | 批量去水印 |
 | `camera_move.py` | 2.5D 视差 / 呼吸感 / 手持微抖运镜 |
 | `make_clips.py` | 分发到 Pollinations / LTX 真动态，运镜只作兜底 |
 | `audio_score.py` | 加法合成 BGM + 房间音 + 精确闪避 |
 | `assemble.py` | 逐镜转场、字幕、首尾淡入淡出 |
-| `grade.py` | 全片统一调色 + 暗角 + 颗粒 + 溢出 |
+| `grade.py` | 全片统一调色 + 暗角 + 颗粒 + 溢出（亮度守恒 + 保留音轨） |
 
 ---
 
@@ -501,9 +643,12 @@ python grade.py --in raw.mp4 --out final.mp4 --preset amber
 **粗糙不是素材不够好，是各环节各做各的。**
 
 把分镜、时长、台词、色调、音量全部收进一份主控数据，
-让每个环节都从它读取；再用测量（暖度、信噪比、时长、亮度连续性）
-而不是感觉来验收——片子自然就精致了。
+让每个环节都从它读取；再用测量（暖度、信噪比、时长、亮度连续性、
+仿射残差）而不是感觉来验收——片子自然就精致了。
 
 **但"精致"的前提是"真"。** 主体自己没有运动的成片，再怎么调色加颗粒
 都还是图片拼接。**运镜不是动态的替代品**——先解决真动态的通道，
 再谈精致。
+
+而解决真动态最省事的办法，往往不是去生成，而是**去找真实拍摄素材**：
+它天生就是真动态、镜头语言专业、角色一致性天然成立，而且零额度零 key。

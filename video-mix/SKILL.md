@@ -1,6 +1,6 @@
 ---
 name: video-mix
-description: 混剪视频制作的端到端流水线skill，基于免费云端接口实现文生图、图生视频、图片对口型、配音与字幕生成，最终用ffmpeg本地合成为带转场和字幕的成片。支持配置 Pollinations API key 获得无水印生成与长期可用额度，内置内容缓存与额度查询以控制消耗。当用户需要"做混剪视频""AI生成视频""图片转视频""让图片说话""对口型""AI配音""批量生成分镜素材""短视频批量生产"时使用本skill。This skill should be used when creating montage/compilation videos, generating images or video from text, animating still images, lip-syncing photos to audio, or batch-producing short-form video content.
+description: 混剪视频制作的端到端流水线skill。默认路线是"真实素材优先"：抓取免key实拍视频、用仿射残差算法自动挑选真动态片段并定位主体裁切，再用ffmpeg本地合成为带转场、字幕与统一调色的成片，零额度零key。同时支持文生图、图生视频、图片对口型、配音与字幕生成，可配置 Pollinations API key 获得无水印生成与长期可用额度。当用户需要"做混剪视频""AI生成视频""图片转视频""让图片说话""对口型""AI配音""批量生成分镜素材""短视频批量生产""萌宠视频"时使用本skill。This skill should be used when creating montage/compilation videos, generating images or video from text, animating still images, lip-syncing photos to audio, or batch-producing short-form video content.
 agent_created: true
 ---
 
@@ -82,6 +82,28 @@ Hugging Face ZeroGPU 的免费额度**按天计，不是按次计**：
 | 是否需要人声 | 是 | 涉及出镜人物则必须做对口型 |
 
 **若用户只给了一个模糊需求**（如"做个混剪视频"），先产出分镜表让用户确认，不要直接开跑——每张图都要等 45 秒限速，返工代价高。
+
+### 第 0.5 步：先定素材路线（决定成片上限的一步）
+
+**这是整个流程里最关键的一次决策。**混剪片的上限由"素材是不是真动态"决定，
+不由提示词写得多好决定。先在这里把路线定了，再往下走。
+
+| 路线 | 什么时候选 | 真动态残差 | 成本 |
+|---|---|---|---|
+| **A. 真实素材优先**（默认） | 题材是实物/实景（萌宠、产品、旅行、街景、美食） | **0.7 – 5.6** | 零额度，几分钟 |
+| B. AI 生成 + 图生视频 | 题材必须虚构、画风必须统一 | 0.2 – 1.0（弱且不稳） | 每日 2–8 镜额度 |
+| C. 静态图 + 运镜 | 实在没有可用素材 | **0.03 – 0.09** | 零额度，但一眼假 |
+
+> 残差 = `measure_motion.py` 的仿射残差。仿射模型能解释 zoom/pan，解释不了主体
+> 自己的动作，所以残差高 = 主体真的在动。**C 路线和 A 路线差 10–80 倍**，
+> 这就是"图片拼接"和"真动态"之间的真实差距。
+
+**默认走 A 路线。**理由：真实拍摄素材天生就是真动态、镜头语言专业、
+角色一致性天然成立（同一只猫就是同一只猫），而且**零额度零 key**。
+实测 A 路线做 5 秒萌宠片：残差 2.10，判定 `REAL MOTION`。
+
+只有当主题无法用实拍覆盖时，才退回 B；B 拿不到额度时再退 C，
+并且要在交付时**明确告诉用户这是运镜版**。
 
 ### 第 1 步：写分镜表
 
@@ -188,7 +210,66 @@ python scripts/mix.py --clips clips/c1.mp4 clips/c2.mp4 clips/c3.mp4 \
 - `--bgm` 会用 `sidechaincompress` 自动在有人声时压低 BGM（`--no-duck` 关闭）
 - 字幕字号默认按输出宽度 4.5% 自适应；用 `--subtitle-size` 手动覆盖
 
-### 第 6.5 步（推荐）：精细化流水线 —— 从"能看"到"能发"
+### 第 6.5 步（默认路线）：真实素材优先流水线
+
+**这是 A 路线的完整流程，四个脚本串起来，全程零额度零 key。**
+
+核心思路：**不要自己生成画面，去下载真实拍摄素材，然后用算法挑出"动得最狠"的那一段。**
+
+```bash
+# 1. 建素材池：按关键词抓免 key 的实拍视频，自动打分排序
+python scripts/stock_pool.py --out pool --workers 8
+python scripts/stock_pool.py --out pool --score-only     # 只重新打分，不重下
+
+# 2. 自动选段：每个片段挑出活动最强的窗口，并定位主体在画面的哪个位置
+python scripts/stock_select.py pool --out selects.json --window 1.7
+
+# 3. 写分镜方案：把选段结果填进 plan，决定每镜时长、裁切位置、字幕
+#    （裁切位置来自 selects.json 的 crop_frac，指向主体所在处）
+python scripts/build_from_pool.py --pool pool --selects selects.json \
+  --plan kitty_plan.json --out raw.mp4 \
+  --audio audio/mix.wav --subtitles audio/voice.srt --clips-out clips
+
+# 4. 全片统一调色（一次过，跨镜头色温一致）
+python scripts/grade.py --in raw.mp4 --out final.mp4 --preset natural
+```
+
+#### 关键机制
+
+**选段器 `stock_select.py`** 对每帧做仿射拟合，把 zoom/pan 吸收掉，
+剩下的残差图就是"主体自己动了多少"。然后用**截尾均值**（trimmed mean）
+给每个候选窗口打分——不用中位数，因为中位数在窗口有一半是活动段时就饱和了，
+会只选中爆发片段的边缘；也不用普通均值，因为单帧噪声就能赢下整个窗口。
+
+**裁切器 `best_crop`** 在源画面上左右搜索，把竖屏 9:16 的取景框推到
+主体所在的位置。这样从横屏实拍素材里裁竖屏，猫不会跑出画面。
+
+**验收 `measure_motion.py`** 是唯一的事实来源：
+
+```bash
+python scripts/measure_motion.py final.mp4          # 成片
+python scripts/measure_motion.py --dir clips/        # 逐镜
+```
+
+| 残差 | 判定 |
+|---|---|
+| ≥ 0.60 | `REAL MOTION` ✅ |
+| 0.35 – 0.60 | `slight motion` ⚠️ |
+| < 0.35 | `STATIC (camera move only)` ❌ 一眼假 |
+
+**交付前必须跑这个**，残差不达标就不要说是"真动态"。
+
+#### 素材来源
+
+`stock_pool.py` 抓的是 Mixkit 免 key 实拍库，实测 20 条里 6 条是真动态
+（残差 0.75 – 5.6），够做 5–30 秒的片子。片段自带 slug 描述
+（如 `white-cat-with-blue-eyes`、`petting-a-cute-cat-close-up`），
+选段时会一起输出，**选镜时优先挑同品种、同色系的片段**，
+保证角色一致性——虎斑配虎斑，别把橘猫和黄白猫剪在一起。
+
+### 第 6.6 步：AI 生成素材的精细化流水线
+
+> 主题无法用实拍覆盖时才走这条（见第 0.5 步的路线表）。
 
 上面那条快路径出的片子**能用但粗糙**。粗糙的根源不在素材，而在五个环节
 各做各的：分辨率被裁掉了、色调不统一、运镜一眼假、剪辑没节奏、音乐像测试音。
@@ -391,6 +472,29 @@ python scripts/dewatermark.py --image shots/shot01.jpg --out shots/shot01_clean.
 19. **别为了让剪映刷新草稿就去杀剪映进程**。剪映启动时自己会扫描草稿目录，
     重启即可。强杀有丢失未保存内容的风险。
 
+### 真实素材路线专属坑
+
+20. **静态图 + 运镜 ≠ 真动态，差距是 10–80 倍**。zoom/pan 能被仿射模型完全解释，
+    残差接近 0；主体自己的动作解释不了，残差保留。实测：运镜版 0.035–0.087，
+    实拍素材 0.75–1.03，真实素材拼接的成片 2.10。**交付前必须用
+    `measure_motion.py` 量**，残差 < 0.35 的片子不能说是"真动态"。
+21. **ffmpeg 自带的 `vignette` 滤镜不能用**。任何角度（PI/3.4 到 PI/5）都会
+    吃掉 20%–45% 的平均亮度，`PI/4` 时更狠。柔和暗角要用 `geq` 生成径向
+    亮度遮罩再 `blend=multiply`，才能做到亮度守恒。
+22. **调色必须保留音轨**。`grade.py` 只映射视频流的话，旁白会被静默丢弃
+    （画面完全正常，音频没了）。用 `-map 0:a? -c:a copy` 带上。
+23. **选段窗口不能用中位数打分**。中位数在窗口有一半是活动段时就饱和，
+    会只选中一段爆发动作的边缘，错过动作本身；普通均值又会被单帧噪声带跑。
+    用**截尾均值**（两端各切 10%）——既对"整段都在动"敏感，又不被尖峰骗。
+24. **Pollinations 图生视频不能把起始帧 base64 塞进 query**。一张 1024px
+    的图 base64 后 URL 约 102KB，触发 HTTP 414。改成先 POST 到
+    `https://media.pollinations.ai/upload` 拿到媒体 URL，再把 URL 传进 `image=` 参数。
+25. **Mixkit 免 key 直链格式**是
+    `https://assets.mixkit.co/videos/{id}/{id}-720.mp4`，
+    `1080` 和 `preview` 档不存在，只有 `720` 可用。
+26. **子进程探测 ffmpeg 流信息时不能用 `-loglevel error`**。那个级别会连流表
+    一起吞掉，文件明明有音频却探测成没有。探测用默认 loglevel。
+
 ## 资源消耗预期
 
 | 步骤 | 耗时 | 外部依赖 |
@@ -422,6 +526,10 @@ python scripts/dewatermark.py --image shots/shot01.jpg --out shots/shot01_clean.
 | `scripts/lipsync.py` | 图片或视频对口型 |
 | `scripts/tts.py` | 配音 + 同步字幕 |
 | `scripts/mix.py` | 混剪合成：转场 + 字幕 + BGM 闪避 |
+| `scripts/stock_pool.py` | 抓取免 key 实拍素材库并自动打分（零额度） |
+| `scripts/stock_select.py` | 自动选段（截尾均值）+ 主体定位裁切 |
+| `scripts/build_from_pool.py` | 从真实素材切裁拼接成片，带转场与字幕 |
+| `scripts/measure_motion.py` | 仿射残差测量：区分真动态与运镜（**交付前必跑**） |
 | `scripts/jianying_draft.py` | 生成剪映专业版草稿（多轨：视频/字幕/旁白/BGM，带转场与闪避关键帧） |
 | `scripts/jianying_crypto.py` | 剪映草稿离线加解密（AES-256-GCM，无需安装剪映） |
 | `scripts/jianying_pack.py` | 导出剪映素材包 + FCPXML（版本无关的降级方案） |
@@ -434,19 +542,31 @@ python scripts/dewatermark.py --image shots/shot01.jpg --out shots/shot01_clean.
 | `scripts/make_clips.py` | 分发到真动态或运镜，额度耗尽自动降级 |
 | `scripts/audio_score.py` | 加法合成 BGM + 房间底噪 + 精确闪避混音 |
 | `scripts/assemble.py` | 逐镜转场 + 字幕样式 + 首尾淡入淡出 |
-| `scripts/grade.py` | 全片统一调色 + 暗角 + 颗粒 + 高光溢出 |
+| `scripts/grade.py` | 全片统一调色 + 暗角 + 颗粒 + 高光溢出（亮度守恒 + 保留音轨） |
 | `tests/test_jianying.py` | 剪映接入测试套件（62 个用例，只用标准库） |
+| `tests/test_measure_motion.py` | 动态判定阈值与 CLI 测试（5 个用例） |
+| `tests/test_stock_pipeline.py` | 真实素材流水线测试（18 个用例） |
 
 ## 自测
 
-改动剪映相关脚本后跑一遍回归：
+改动脚本后跑一遍回归：
 
 ```bash
-python3 tests/test_jianying.py -v
+python3 -m unittest discover -s tests -v
 ```
 
-62 个用例，约 30 秒。覆盖草稿加解密、SRT 解析、时间单位（微秒）、
-校验器的故障注入、FCPXML 命名空间，以及三个脚本的端到端命令行调用。
+**85 个用例，约 40 秒。**覆盖草稿加解密、SRT 解析、时间单位（微秒）、
+校验器的故障注入、FCPXML 命名空间、三个脚本的端到端命令行调用，
+以及动态判定阈值、选段窗口、主体裁切、调色亮度守恒与音轨保留。
+
+其中两项回归对应两个真实踩过的坑，值得单独说：
+
+- **调色必须守住亮度。**`colortemperature` + `vignette` 叠加曾把画面
+  亮度砍掉 41%，成片发灰发暗。现在 `grade.py` 每次渲染后实测亮度，
+  超出预算就迭代补偿，直到落在阈值内。
+- **调色必须保留音轨。**`grade.py` 早期只映射视频流，旁白被静默丢弃。
+  现在用 `-map 0:a?` 带上音频。
+
 测试素材用 ffmpeg 现场合成，不依赖任何外部文件；缺 ffmpeg 或
 `pycryptodome` 时相关用例会自动跳过。
 
