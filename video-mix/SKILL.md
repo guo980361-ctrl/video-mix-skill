@@ -257,6 +257,11 @@ python scripts/measure_motion.py --dir clips/        # 逐镜
 | 0.35 – 0.60 | `slight motion` ⚠️ |
 | < 0.35 | `STATIC (camera move only)` ❌ 一眼假 |
 
+> 工具按固定 10fps 重采样、覆盖整片再均匀取样，并去掉补边。
+> 所以"整片残差"真的是整片的加权平均，而不是开头那 1.6 秒。
+> 阈值 0.60 在新采样策略下重新标定过：真实实拍 1.75–2.20，
+> 运镜静态 0.07–0.19，中间是空的。
+
 **交付前必须跑这个**，残差不达标就不要说是"真动态"。
 
 #### 素材来源
@@ -544,7 +549,7 @@ python scripts/dewatermark.py --image shots/shot01.jpg --out shots/shot01_clean.
 | `scripts/assemble.py` | 逐镜转场 + 字幕样式 + 首尾淡入淡出 |
 | `scripts/grade.py` | 全片统一调色 + 暗角 + 颗粒 + 高光溢出（亮度守恒 + 保留音轨） |
 | `tests/test_jianying.py` | 剪映接入测试套件（62 个用例，只用标准库） |
-| `tests/test_measure_motion.py` | 动态判定阈值与 CLI 测试（5 个用例） |
+| `tests/test_measure_motion.py` | 动态判定阈值、整片覆盖与 CLI 测试（8 个用例） |
 | `tests/test_stock_pipeline.py` | 真实素材流水线测试（18 个用例） |
 
 ## 自测
@@ -555,7 +560,7 @@ python scripts/dewatermark.py --image shots/shot01.jpg --out shots/shot01_clean.
 python3 -m unittest discover -s tests -v
 ```
 
-**85 个用例，约 40 秒。**覆盖草稿加解密、SRT 解析、时间单位（微秒）、
+**88 个用例，约 40 秒。**覆盖草稿加解密、SRT 解析、时间单位（微秒）、
 校验器的故障注入、FCPXML 命名空间、三个脚本的端到端命令行调用，
 以及动态判定阈值、选段窗口、主体裁切、调色亮度守恒与音轨保留。
 

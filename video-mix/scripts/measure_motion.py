@@ -33,28 +33,69 @@ import numpy as np
 sys.path.insert(0, str(Path.home() / ".workbuddy" / "skills" / "video-mix" / "scripts"))
 
 
-def read_frames(path: Path, max_frames: int = 48,
-                size: int = 256) -> list[np.ndarray]:
+def _probe_dims(path: Path) -> tuple[int, int]:
+    """Return the (width, height) of a video."""
+    import re
+    import subprocess
+
+    from vmix_common import ffmpeg_bin
+
+    r = subprocess.run([ffmpeg_bin(), "-hide_banner", "-i", str(path)],
+                       capture_output=True, text=True)
+    m = re.search(r"[,\s](\d{3,5})x(\d{3,5})[\s,\[]", r.stderr)
+    if not m:
+        raise RuntimeError("cannot read video dimensions")
+    return int(m.group(1)), int(m.group(2))
+
+
+def read_frames(path: Path, max_frames: int = 144, size: int = 256,
+                sample_fps: float = 10.0) -> list[np.ndarray]:
     """Decode a clip to a list of grayscale float arrays.
 
     Uses ffmpeg to pipe raw gray frames, because imageio's pyav plugin is
     an optional extra that is often missing.
+
+    The whole clip is sampled, not just its head.  Two things matter
+    here:
+
+    * ``fps=`` resamples to a fixed rate, so every clip in a batch is
+      measured with the same interval between frames and the residual
+      stays comparable across clips of different lengths.
+    * The frame budget is spent across the *entire* duration.  Taking the
+      first N frames of a 10 s montage measures only its opening shot,
+      which is how a weak first clip used to hide behind a strong one.
+
+    Frames are scaled to a fixed width and keep their aspect ratio.  No
+    padding: black bars carry no motion and would drag the residual of
+    a vertical clip down towards the horizontal ones.
     """
     import subprocess
 
     from vmix_common import ffmpeg_bin
 
+    src_w, src_h = _probe_dims(path)
+    out_h = max(2, int(round(size * src_h / src_w / 2)) * 2)
+
     cmd = [ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
-           "-i", str(path), "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease,"
-           f"pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=black,format=gray",
-           "-frames:v", str(max_frames), "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+           "-i", str(path),
+           "-vf", f"fps={sample_fps},scale={size}:{out_h},format=gray",
+           "-f", "rawvideo", "-pix_fmt", "gray", "-"]
     raw = subprocess.run(cmd, capture_output=True).stdout
-    n = size * size
+    n = size * out_h
     count = len(raw) // n
     if count < 1:
         raise RuntimeError("no frames decoded")
+
     arr = np.frombuffer(raw[:count * n], dtype=np.uint8)
-    return [f.astype(np.float32) for f in arr.reshape(count, size, size)]
+    frames = list(arr.reshape(count, out_h, size))
+    frames = [f.astype(np.float32) for f in frames]
+
+    # Spend the frame budget across the whole clip.  Even sampling keeps
+    # every part of the video represented.
+    if len(frames) > max_frames:
+        step = len(frames) / max_frames
+        frames = [frames[int(i * step)] for i in range(max_frames)]
+    return frames
 
 
 def optical_flow(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

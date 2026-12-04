@@ -97,6 +97,82 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(measure_motion.verdict(1.03), "REAL MOTION")
 
 
+class TestFullClipCoverage(unittest.TestCase):
+    """The measurement must look at the whole clip, not just its head.
+
+    A regression guard.  The decoder used to take the first N frames of the
+    file, which on a 30 fps montage means the first 1.6 seconds.  A montage
+    whose opening shot was weak therefore reported the residual of that
+    opening shot for the entire film, and a strong clip at the end was
+    invisible to the check.
+    """
+
+    def _late_motion_clip(self, path: Path, seconds: float = 10.0,
+                          fps: int = 30) -> Path:
+        """Grey for the first half, white for the second half.
+
+        The brightness step makes it trivial to check *where* in the
+        clip the decoded frames came from: the first sample is grey,
+        the last one is white.  A decoder that only reads the head of
+        the file never sees the white part.
+        """
+        from vmix_common import ffmpeg_bin
+
+        w, h = 320, 240
+        cmd = [
+            ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", f"color=c=gray:s={w}x{h}:d={seconds / 2:.2f}",
+            "-f", "lavfi", "-i", f"color=c=white:s={w}x{h}:d={seconds / 2:.2f}",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[out]",
+            "-map", "[out]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-r", str(fps), str(path),
+        ]
+        subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return path
+
+    def test_sampling_reaches_the_end_of_the_clip(self):
+        """The decoder must look at the tail, not just the head."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = self._late_motion_clip(Path(tmp) / "late.mp4")
+            frames = measure_motion.read_frames(clip)
+            self.assertGreater(len(frames), 20,
+                               "the decoder should sample the whole clip")
+            first = float(frames[0].mean())
+            last = float(frames[-1].mean())
+            self.assertLess(first, 180,
+                            "the first sample should still be in the grey half")
+            self.assertGreater(last, 200,
+                               "the last sample must come from the white half, "
+                               "so the decoder covered the whole clip")
+
+    def test_frame_budget_is_respected(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = self._late_motion_clip(Path(tmp) / "late.mp4", seconds=30.0)
+            frames = measure_motion.read_frames(clip, max_frames=40)
+            self.assertLessEqual(len(frames), 40)
+            self.assertGreater(len(frames), 10,
+                               "a long clip must still be sampled")
+
+    def test_aspect_ratio_is_preserved_without_padding(self):
+        """Padding would add black bars, which carry no motion."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = _write_clip(Path(tmp) / "wide.mp4",
+                               _moving_subject_frames(160, 320, 8))
+            frames = measure_motion.read_frames(clip, size=256)
+            h, w = frames[0].shape
+            self.assertEqual(w, 256)
+            self.assertEqual(h % 2, 0)
+            # 320x160 is 2:1; a padded square would be 256x256
+            self.assertLess(h, 256)
+
+
 class TestCli(unittest.TestCase):
     def test_cli_runs_on_a_generated_clip(self):
         import tempfile
